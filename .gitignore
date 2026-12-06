@@ -10,3 +10,8 @@ MUJOCO_LOG.TXT
 *.log
 .DS_Store
 
+# Local session archive (not part of final GitHub deliverables)
+experiments/
+PROGRESS.md
+REPORT_NOTES.md
+

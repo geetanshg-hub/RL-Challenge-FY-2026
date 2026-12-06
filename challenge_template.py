@@ -26,6 +26,10 @@ SEED = 42
 # ── 2. Design Your Reward Function! ───────────────────────────────────────────
 def my_reward(obs: np.ndarray, action: np.ndarray, info: dict) -> float:
     """
+    Two-scale bounded-exponential depth/attitude reward with near-target velocity
+    braking, zero-bias excess-thrust efficiency (above +2.2 N buoyancy hover),
+    and diagonal null-space twist suppression (v18).
+
     `s = state_dict(obs)` always gives readable names:
         s["depth_err"]   : vertical error from -1.50 m (m)
         s["vz"]          : vertical speed (m/s)
@@ -34,24 +38,30 @@ def my_reward(obs: np.ndarray, action: np.ndarray, info: dict) -> float:
         action           : normalized thruster command(s) in [-1, 1]
     """
     s = state_dict(obs)
-
-    depth_err = abs(s["depth_err"])
-    tilt = float(np.sqrt(s["roll"] ** 2 + s["pitch"] ** 2))
+    d = abs(s["depth_err"])
     vz = abs(s["vz"])
-    ang_rate = float(np.sqrt(s["wx"] ** 2 + s["wy"] ** 2))
-    effort = float(np.mean(action ** 2))
 
-    # Phases 2-3 only depend on depth_err, vz, and effort; Phases 4-5 add tilt & ang_rate!
-    is_depth_only = len(obs) <= 2
-    reward = (
-        1.5 * np.exp(-8.0 * depth_err ** 2) - 1.0 * depth_err
-        + (0.0 if is_depth_only else 1.5 * np.exp(-6.0 * tilt ** 2) - 0.8 * tilt)
-        - 0.15 * vz
-        - 0.10 * ang_rate
-        - 0.04 * effort
-        + 0.40
-    )
-    return float(reward)
+    r_depth = 1.8 * np.exp(-5.0 * d) + 2.0 * np.exp(-35.0 * d) - 1.0 * (d ** 2)
+    total_thr = float(info.get("total_thrust_n", 0.0))
+    excess_thr = max(0.0, total_thr - 2.2)
+
+    if len(obs) <= 2:
+        r_tilt = 0.0
+        r_damp = -0.06 * vz - 0.10 * (vz ** 2) - 0.30 * np.exp(-15.0 * d) * (vz ** 2)
+        r_eff = -0.025 * excess_thr - 0.04 * float(np.mean(action ** 2))
+        bonus = 0.25
+    else:
+        tilt2 = s["roll"] ** 2 + s["pitch"] ** 2
+        tilt = float(np.sqrt(tilt2))
+        w2 = s["wx"] ** 2 + s["wy"] ** 2
+        w = float(np.sqrt(w2))
+        r_tilt = 1.8 * np.exp(-6.5 * tilt) + 2.2 * np.exp(-36.0 * tilt) - 2.8 * tilt2
+        r_damp = -0.06 * vz - 0.10 * (vz ** 2) - 0.08 * w - 0.12 * w2
+        null_waste = float((action[0] - action[1] + action[2] - action[3]) ** 2)
+        r_eff = -0.035 * excess_thr - 0.12 * float(np.mean(action ** 2)) - 0.40 * null_waste
+        bonus = 0.65
+
+    return float(r_depth + r_tilt + r_damp + r_eff + bonus)
 
 
 # ── 3. Train & Render Animation! ──────────────────────────────────────────────

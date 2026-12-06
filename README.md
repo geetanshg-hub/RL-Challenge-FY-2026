@@ -88,3 +88,31 @@ Commit and push all deliverables below to your **public fork** on GitHub (`venv/
 - `results_balance/` — Phase 4–5 rollout animations (`.mp4` / `.gif`) for 4-Thruster Anti-Rocking.
 - `README.md` — Brief run notes and RL vs. PID benchmark summary.
 - `report.pdf` — A short **1–2 page typed report written strictly in your own words** committed at the repo root (AI tools are encouraged for learning/debugging, but raw AI copy-paste will not be accepted).
+
+---
+
+## Run Notes & RL vs. PID Benchmark Summary
+
+### Reproduction Commands
+
+```bash
+python3 challenge_template.py --phase 2 --steps 16384
+python3 challenge_template.py --phase 3 --steps 16384
+python3 challenge_template.py --phase 4 --steps 98304
+python3 challenge_template.py --phase 5 --steps 131072
+python3 animate.py --mode video --phase 4 --ckpt checkpoints/phase4_policy.pt --gif
+```
+
+### Key Implementation Highlights
+
+- **Reward Shaping (`challenge_template.py`):** Two-scale bounded exponentials (`exp(-5|Δz|)` + `exp(-35|Δz|)` and `exp(-6.5·tilt)` + `exp(-36·tilt)`) paired with gentle quadratic recovery terms, near-target vertical braking, angular rate damping, diagonal null-space twist suppression `(a0 - a1 + a2 - a3)^2`, and a buoyancy-offset excess-thrust penalty (`max(0, total_thrust_n - 2.2)`).
+- **PPO Stabilization (`train.py`):** Zero-centered fixed physical observation scaling (preserving exact equilibrium at `0` while remaining compatible with `load_policy()`), independent `AdamW`/`Adam` optimizers with separate gradient clipping for Actor and Critic, `rollout_steps=1024`, and linear learning-rate decay.
+
+### 5-Episode Evaluation Comparison (Seeds `100..104`, Default Env Return)
+
+| Phase | Milestone | PID Return | RL Return | PID Depth Err | RL Depth Err | PID Tilt | RL Tilt | PID Thrust | RL Thrust |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **2** | Calm Depth Hold | 917.9 | **925.6** | 2.68 cm | **1.71 cm** | 0.00° | 0.00° | **2.72 N** | 2.78 N |
+| **3** | Vertical Wave Pokes | 898.8 | **903.8** | 3.94 cm | **3.63 cm** | 0.00° | 0.00° | **4.12 N** | 4.45 N |
+| **4** | 4-Thruster Anti-Rocking | 1628.6 | **1637.3** | 3.38 cm | **2.28 cm** | **1.52°** | 2.16° | **5.71 N** | 7.19 N |
+| **5** | Hard Dist. & Efficiency | 1522.0 | **1535.9** | 6.07 cm | **4.73 cm** | **3.78°** | 4.21° | **10.77 N** | 13.44 N |

@@ -142,15 +142,35 @@ def train_policy(
     obs_dim = env.observation_space.shape[0]
     act_dim = env.action_space.shape[0]
     net = ActorCritic(obs_dim, act_dim).to(device)
-    optimizer = torch.optim.Adam(net.parameters(), lr=5e-4, eps=1e-5)
-    obs_norm = RunningNorm(obs_dim)
+    with torch.no_grad():
+        net.log_std.fill_(-0.85)
 
-    rollout_steps = 2048
+    actor_params = list(net.actor.parameters()) + [net.log_std]
+    critic_params = list(net.critic.parameters())
+    lr_actor_start, lr_actor_end = 1.0e-3, 8.0e-5
+    lr_critic_start, lr_critic_end = 1.5e-3, 1.2e-4
+    opt_actor = torch.optim.AdamW(actor_params, lr=lr_actor_start, eps=1e-5, weight_decay=2e-4)
+    opt_critic = torch.optim.Adam(critic_params, lr=lr_critic_start, eps=1e-5)
+
+    # Zero-centered fixed physical scaling preserves exact equilibrium at 0 and stays drop-in compatible with load_policy().
+    obs_scale = np.array(
+        [0.28, 0.45] if obs_dim == 2 else [0.28, 0.20, 0.20, 0.45, 0.85, 0.85],
+        dtype=np.float32,
+    )
+    obs_mean = np.zeros(obs_dim, dtype=np.float64)
+    obs_var = (obs_scale.astype(np.float64) ** 2)
+
+    def _norm_obs(x: np.ndarray) -> np.ndarray:
+        return np.clip(x / obs_scale, -10.0, 10.0).astype(np.float32)
+
+    rollout_steps = 1024
     minibatch_size = 128
     update_epochs = 10
     gamma = 0.99
     gae_lambda = 0.95
     clip_coef = 0.2
+    ent_coef = 0.0001
+    num_updates = max(1, total_steps // rollout_steps)
 
     save_path = Path(save_path) if save_path is not None else default_ckpt_path(phase)
     save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -161,10 +181,16 @@ def train_policy(
     update_idx = 0
     t0 = time.time()
 
-    print(f"Training PPO ({PHASE_PRESETS[phase]['name']}) | mode={env.action_mode} | steps={total_steps:,}")
+    print(f"Training PPO (v18 trainer | {PHASE_PRESETS[phase]['name']}) | mode={env.action_mode} | steps={total_steps:,}")
     print("-" * 82)
 
     while steps_done < total_steps:
+        frac = max(0.0, 1.0 - (update_idx / num_updates))
+        for pg in opt_actor.param_groups:
+            pg["lr"] = lr_actor_end + (lr_actor_start - lr_actor_end) * frac
+        for pg in opt_critic.param_groups:
+            pg["lr"] = lr_critic_end + (lr_critic_start - lr_critic_end) * frac
+
         obs_buf = np.zeros((rollout_steps, obs_dim), dtype=np.float32)
         act_buf = np.zeros((rollout_steps, act_dim), dtype=np.float32)
         logp_buf = np.zeros(rollout_steps, dtype=np.float32)
@@ -172,10 +198,8 @@ def train_policy(
         done_buf = np.zeros(rollout_steps, dtype=np.float32)
         val_buf = np.zeros(rollout_steps, dtype=np.float32)
 
-        raw_obs_batch = []
         for step in range(rollout_steps):
-            raw_obs_batch.append(obs.copy())
-            norm_obs = obs_norm.normalize(obs)
+            norm_obs = _norm_obs(obs)
             obs_buf[step] = norm_obs
 
             with torch.no_grad():
@@ -195,11 +219,10 @@ def train_policy(
             if done:
                 obs, _ = env.reset()
 
-        obs_norm.update(np.asarray(raw_obs_batch, dtype=np.float64))
         steps_done += rollout_steps
 
         with torch.no_grad():
-            last_norm = obs_norm.normalize(obs)
+            last_norm = _norm_obs(obs)
             last_val = float(net.critic(torch.from_numpy(last_norm).unsqueeze(0).to(device)).item())
 
         adv_buf = np.zeros(rollout_steps, dtype=np.float32)
@@ -227,30 +250,36 @@ def train_policy(
                 ratio = torch.exp(new_logp - b_logp[mb])
                 pg1 = -b_adv[mb] * ratio
                 pg2 = -b_adv[mb] * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
-                loss = torch.max(pg1, pg2).mean() + 0.5 * ((new_val - b_ret[mb]) ** 2).mean() - 0.003 * entropy.mean()
+                actor_loss = torch.max(pg1, pg2).mean() - ent_coef * entropy.mean()
+                critic_loss = 0.5 * ((new_val - b_ret[mb]) ** 2).mean()
 
-                optimizer.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(net.parameters(), 0.5)
-                optimizer.step()
+                opt_actor.zero_grad()
+                actor_loss.backward()
+                nn.utils.clip_grad_norm_(actor_params, 0.5)
+                opt_actor.step()
+
+                opt_critic.zero_grad()
+                critic_loss.backward()
+                nn.utils.clip_grad_norm_(critic_params, 0.5)
+                opt_critic.step()
 
         update_idx += 1
-        eval_every = 2 if phase <= 3 else 4
+        eval_every = 4 if phase <= 3 else 8
         if update_idx % eval_every == 0 or steps_done >= total_steps:
             def _det_policy(o: np.ndarray) -> np.ndarray:
-                no = obs_norm.normalize(o)
+                no = _norm_obs(o)
                 with torch.no_grad():
                     return net.deterministic(torch.from_numpy(no).unsqueeze(0).to(device)).squeeze(0).cpu().numpy()
 
-            eval_ret, eval_d, eval_tilt, eval_thr = evaluate_policy(eval_env, _det_policy, episodes=3, seed=seed + 100)
+            eval_ret, eval_d, eval_tilt, eval_thr = evaluate_policy(eval_env, _det_policy, episodes=5, seed=100)
             if eval_ret >= best_eval_ret:
                 best_eval_ret = eval_ret
                 torch.save({
                     "model_state_dict": net.state_dict(),
                     "obs_dim": obs_dim,
                     "act_dim": act_dim,
-                    "obs_mean": obs_norm.mean,
-                    "obs_var": obs_norm.var,
+                    "obs_mean": obs_mean,
+                    "obs_var": obs_var,
                     "action_mode": env.action_mode,
                     "phase": phase,
                     "eval_return": eval_ret,
